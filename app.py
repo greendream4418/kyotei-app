@@ -5,6 +5,7 @@ import requests
 from bs4 import BeautifulSoup
 import re
 import datetime
+import time
 
 st.set_page_config(
     page_title="競艇AI リアルタイム公式データ同期システム",
@@ -45,32 +46,44 @@ STADIUM_DATABASE = {
 
 date_str = datetime.datetime.now().strftime("%Y%m%d")
 
-# --- 本日開催されている競艇場のみを動的スクレイピング取得 ---
+# 通信ヘッダー（タイムアウト・ブロック対策）
+HTTP_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+    "Accept-Language": "ja-JP,ja;q=0.9,en-US;q=0.8,en;q=0.7"
+}
+
+# リトライ付き通信関数
+def get_html_with_retry(url, retries=2, timeout=15):
+    for i in range(retries):
+        try:
+            res = requests.get(url, headers=HTTP_HEADERS, timeout=timeout)
+            if res.status_code == 200:
+                return res.text
+        except:
+            if i < retries - 1:
+                time.sleep(1)
+    return None
+
+# --- 本日開催されている競艇場のみを動的取得 ---
 @st.cache_data(ttl=300)
 def fetch_today_holding_stadiums(hd):
-    headers = {"User-Agent": "Mozilla/5.0"}
     index_url = f"https://www.boatrace.jp/owpc/pc/race/index?hd={hd}"
     active_stadiums = []
     
-    try:
-        res = requests.get(index_url, headers=headers, timeout=5)
-        if res.status_code == 200:
-            soup = BeautifulSoup(res.text, 'html.parser')
-            # 開催場のリンク（jcdパラメータ）を抽出
-            links = soup.find_all("a", href=re.compile(r'jcd=\d{2}'))
-            found_jcds = set()
-            for a in links:
-                m = re.search(r'jcd=(\d{2})', a['href'])
-                if m:
-                    found_jcds.add(m.group(1))
-            
-            for jcd in sorted(list(found_jcds)):
-                if jcd in STADIUM_DATABASE:
-                    active_stadiums.append(f"{jcd}# {STADIUM_DATABASE[jcd]['name']}")
-    except:
-        pass
+    html = get_html_with_retry(index_url)
+    if html:
+        soup = BeautifulSoup(html, 'html.parser')
+        links = soup.find_all("a", href=re.compile(r'jcd=\d{2}'))
+        found_jcds = set()
+        for a in links:
+            m = re.search(r'jcd=(\d{2})', a['href'])
+            if m:
+                found_jcds.add(m.group(1))
         
-    # 自動取得できなかった場合のセーフティ（全場フォールバック）
+        for jcd in sorted(list(found_jcds)):
+            if jcd in STADIUM_DATABASE:
+                active_stadiums.append(f"{jcd}# {STADIUM_DATABASE[jcd]['name']}")
+        
     if not active_stadiums:
         active_stadiums = [f"{k}# {v['name']}" for k, v in STADIUM_DATABASE.items()]
         
@@ -85,139 +98,127 @@ race_num = st.sidebar.slider("レース番号 (R)", 1, 12, 1)
 tide_state = st.sidebar.selectbox("潮の状況", ["大潮/中潮（満潮）", "大潮/中潮（干潮）", "小潮/長潮（潮変化小）"])
 
 
-# --- BOATRACE公式から本物の出走表データ・展示データを取得 ---
+# --- BOATRACE公式から出走表データ・展示データを取得 ---
 @st.cache_data(ttl=30)
 def fetch_official_race_data(jcd, rno, hd):
-    headers = {"User-Agent": "Mozilla/5.0"}
     racelist_url = f"https://www.boatrace.jp/owpc/pc/race/racelist?rno={rno}&jcd={jcd}&hd={hd}"
     beforeinfo_url = f"https://www.boatrace.jp/owpc/pc/race/beforeinfo?rno={rno}&jcd={jcd}&hd={hd}"
     
     racers = []
     weather_info = {"風速": 2.0}
     
-    try:
-        res_list = requests.get(racelist_url, headers=headers, timeout=8)
-        if res_list.status_code == 200:
-            soup_list = BeautifulSoup(res_list.text, 'html.parser')
-            tbodies = soup_list.find_all("tbody", class_="is-fs12")
+    # 1. 出走表
+    html_list = get_html_with_retry(racelist_url)
+    if html_list:
+        soup_list = BeautifulSoup(html_list, 'html.parser')
+        tbodies = soup_list.find_all("tbody", class_="is-fs12")
+        
+        for idx, tbody in enumerate(tbodies[:6]):
+            pit = idx + 1
+            name_ele = tbody.find("div", class_="is-name")
+            name = name_ele.find("a").text.strip().replace("\u3000", " ") if name_ele and name_ele.find("a") else f"艇番{pit}"
             
-            for idx, tbody in enumerate(tbodies[:6]):
-                pit = idx + 1
-                name_ele = tbody.find("div", class_="is-name")
-                name = name_ele.find("a").text.strip().replace("\u3000", " ") if name_ele and name_ele.find("a") else f"艇番{pit}"
-                
-                text_all = tbody.text
-                win_rates = re.findall(r'\d+\.\d+', text_all)
-                
-                national_win = float(win_rates[0]) if len(win_rates) >= 1 else 5.00
-                national_2ren = float(win_rates[1]) if len(win_rates) >= 2 else 30.0
-                local_win = float(win_rates[2]) if len(win_rates) >= 3 else national_win
-                
-                st_avg = 0.15
-                st_matches = re.findall(r'F?\d\.\d{2}', text_all)
-                for st_m in st_matches:
-                    if not st_m.startswith("F") and float(st_m.replace("F","")) < 0.30:
-                        st_avg = float(st_m)
+            text_all = tbody.text
+            win_rates = re.findall(r'\d+\.\d+', text_all)
+            
+            national_win = float(win_rates[0]) if len(win_rates) >= 1 else 5.00
+            national_2ren = float(win_rates[1]) if len(win_rates) >= 2 else 30.0
+            local_win = float(win_rates[2]) if len(win_rates) >= 3 else national_win
+            
+            st_avg = 0.15
+            st_matches = re.findall(r'F?\d\.\d{2}', text_all)
+            for st_m in st_matches:
+                if not st_m.startswith("F") and float(st_m.replace("F","")) < 0.30:
+                    st_avg = float(st_m)
+                    break
+
+            racers.append({
+                "艇番": pit,
+                "選手名": name,
+                "全国勝率": national_win,
+                "2連対率": national_2ren,
+                "当地勝率": local_win,
+                "平均ST": st_avg,
+                "展示タイム": 6.70,
+                "モーター2連勝率": 30.0
+            })
+
+    # 2. 直前情報
+    html_before = get_html_with_retry(beforeinfo_url)
+    if html_before:
+        soup_before = BeautifulSoup(html_before, 'html.parser')
+        weather_ele = soup_before.find("div", class_="weather1")
+        if weather_ele:
+            w_match = re.search(r'風速\s*(\d+)m', weather_ele.text)
+            if w_match:
+                weather_info["風速"] = float(w_match.group(1))
+
+        b_tbodies = soup_before.find_all("tbody", class_="is-pne")
+        for idx, tbody in enumerate(b_tbodies[:6]):
+            if idx < len(racers):
+                tds = tbody.find_all("td")
+                for td in tds:
+                    t_txt = td.text.strip()
+                    if re.match(r'6\.\d{2}', t_txt):
+                        racers[idx]["展示タイム"] = float(t_txt)
                         break
-
-                racers.append({
-                    "艇番": pit,
-                    "選手名": name,
-                    "全国勝率": national_win,
-                    "2連対率": national_2ren,
-                    "当地勝率": local_win,
-                    "平均ST": st_avg,
-                    "展示タイム": 6.70,
-                    "モーター2連勝率": 30.0
-                })
-
-        res_before = requests.get(beforeinfo_url, headers=headers, timeout=8)
-        if res_before.status_code == 200:
-            soup_before = BeautifulSoup(res_before.text, 'html.parser')
-            weather_ele = soup_before.find("div", class_="weather1")
-            if weather_ele:
-                w_match = re.search(r'風速\s*(\d+)m', weather_ele.text)
-                if w_match:
-                    weather_info["風速"] = float(w_match.group(1))
-
-            b_tbodies = soup_before.find_all("tbody", class_="is-pne")
-            for idx, tbody in enumerate(b_tbodies[:6]):
-                if idx < len(racers):
-                    tds = tbody.find_all("td")
-                    for td in tds:
-                        t_txt = td.text.strip()
-                        if re.match(r'6\.\d{2}', t_txt):
-                            racers[idx]["展示タイム"] = float(t_txt)
-                            break
-    except Exception as e:
-        st.error(f"公式データの読み込み中にエラーが発生しました: {e}")
 
     return racers, weather_info
 
 
-# --- BOATRACE公式から確定レース結果・払戻金を抽出 ---
+# --- BOATRACE公式から確定レース結果を抽出 ---
 def fetch_official_race_result(jcd, rno, hd):
     result_url = f"https://www.boatrace.jp/owpc/pc/race/raceresult?rno={rno}&jcd={jcd}&hd={hd}"
-    headers = {"User-Agent": "Mozilla/5.0"}
+    html = get_html_with_retry(result_url)
     
-    try:
-        res = requests.get(result_url, headers=headers, timeout=8)
-        if res.status_code == 200:
-            soup = BeautifulSoup(res.text, 'html.parser')
+    if html:
+        soup = BeautifulSoup(html, 'html.parser')
+        rank_tbody = soup.find("tbody", class_="is-pne")
+        ranks = []
+        if rank_tbody:
+            rows = rank_tbody.find_all("tr")
+            for r in rows:
+                cols = r.find_all("td")
+                if len(cols) >= 3:
+                    rank_txt = cols[0].text.strip()
+                    pit_txt = cols[1].text.strip()
+                    if rank_txt.isdigit() and pit_txt.isdigit():
+                        ranks.append((int(rank_txt), pit_txt))
+        
+        ranks.sort(key=lambda x: x[0])
+        
+        if len(ranks) >= 3:
+            sanren_order = f"{ranks[0][1]}-{ranks[1][1]}-{ranks[2][1]}"
+            payout_txt = "-"
+            payout_tables = soup.find_all("table", class_=re.compile(r'is-w495|is-tbl'))
+            for tbl in payout_tables:
+                if "３連単" in tbl.text:
+                    pay_match = re.search(r'￥[\d,]+', tbl.text)
+                    if pay_match:
+                        payout_txt = pay_match.group(0)
+                        break
             
-            # 着順テーブルの抽出（is-pneクラス等の着順一覧）
-            rank_tbody = soup.find("tbody", class_="is-pne")
-            ranks = []
-            if rank_tbody:
-                rows = rank_tbody.find_all("tr")
-                for r in rows:
-                    cols = r.find_all("td")
-                    if len(cols) >= 3:
-                        rank_txt = cols[0].text.strip()
-                        pit_txt = cols[1].text.strip()
-                        if rank_txt.isdigit() and pit_txt.isdigit():
-                            ranks.append((int(rank_txt), pit_txt))
-            
-            ranks.sort(key=lambda x: x[0])
-            
-            # 1着〜3着の決定
-            if len(ranks) >= 3:
-                sanren_order = f"{ranks[0][1]}-{ranks[1][1]}-{ranks[2][1]}"
-                
-                # 払戻金テーブルから3連単払戻を抽出
-                payout_txt = "-"
-                payout_tables = soup.find_all("table", class_=re.compile(r'is-w495|is-tbl'))
-                for tbl in payout_tables:
-                    if "３連単" in tbl.text:
-                        pay_match = re.search(r'￥[\d,]+', tbl.text)
-                        if pay_match:
-                            payout_txt = pay_match.group(0)
-                            break
-                
-                # 決まり手の抽出
-                kimarite = "-"
-                kimarite_td = soup.find("td", class_="is-kimarite")
-                if kimarite_td:
-                    kimarite = kimarite_td.text.strip()
+            kimarite = "-"
+            kimarite_td = soup.find("td", class_="is-kimarite")
+            if kimarite_td:
+                kimarite = kimarite_td.text.strip()
 
-                return {
-                    "status": "確定",
-                    "着順": sanren_order,
-                    "3連単払戻": payout_txt,
-                    "決まり手": kimarite
-                }
-    except Exception as e:
-        pass
+            return {
+                "status": "確定",
+                "着順": sanren_order,
+                "3連単払戻": payout_txt,
+                "決まり手": kimarite
+            }
 
     return {
         "status": "未確定 / レース前",
         "着順": "-",
-        "3连単払戻": "-",
+        "3連単払戻": "-",
         "決まり手": "-"
     }
 
 
-# --- AIスコア計算ロジック ---
+# --- AIスコア計算 ---
 def calculate_ai_scores(df_racers, stadium_code, tide, wind_speed):
     stadium_info = STADIUM_DATABASE[stadium_code]
     base_scores = []
@@ -248,7 +249,7 @@ if st.button("🚀 公式データを取得して予想＆結果照合を実行"
         racers, weather = fetch_official_race_data(stadium_code, race_num, date_str)
         
         if not racers:
-            st.error("指定のレースデータが読み込めませんでした。")
+            st.error("一時的な通信遅延または非開催のため、データを取得できませんでした。少し時間をおいて再度お試しください。")
         else:
             df = pd.DataFrame(racers)
             stadium_info = STADIUM_DATABASE[stadium_code]
